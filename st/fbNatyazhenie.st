@@ -181,6 +181,8 @@ VAR
     udiVesRPrev : UDINT;
     xFresh : BOOL;
     rVesAge : REAL;
+    rVesStale : REAL;      // для аварии 7: сбрасывается и свежим отсчётом, и входом в шаг
+    xVesFirst : BOOL := TRUE;
     rVesPer : REAL;
     rVesPerShow : REAL;
     rTl1 : REAL;
@@ -266,7 +268,7 @@ VAR
     xErrA1 : BOOL;
     xErrA2 : BOOL;
     rTmp : REAL;
-    rTmp2 : REAL;
+    udiTmp : UDINT;
 END_VAR
 
 // =====================================================================
@@ -342,6 +344,10 @@ rVpolz := 0.1 * rV1s;
 // =====================================================================
 xFresh := FALSE;
 rVesAge := rVesAge + rDt;
+rVesStale := rVesStale + rDt;
+IF rVesAge > 60.0 THEN
+    rVesAge := 60.0;
+END_IF
 IF xOkVes AND ((udiVesL <> udiVesLPrev) OR (udiVesR <> udiVesRPrev)) THEN
     xFresh := TRUE;
     udiVesLPrev := udiVesL;
@@ -352,12 +358,24 @@ IF xOkVes AND ((udiVesL <> udiVesLPrev) OR (udiVesR <> udiVesRPrev)) THEN
         rVesPer := 0.5;
     END_IF
     rVesAge := 0.0;
+    rVesStale := 0.0;
     rTl3 := rTl2;
     rTl2 := rTl1;
     rTl1 := rKN * fS32(udiVesL) / rVesDiv;
     rTp3 := rTp2;
     rTp2 := rTp1;
     rTp1 := rKN * fS32(udiVesR) / rVesDiv;
+    IF xVesFirst THEN
+        // первый отсчёт после включения — во все ячейки медианы и в фильтры
+        xVesFirst := FALSE;
+        rTl2 := rTl1;
+        rTl3 := rTl1;
+        rTp2 := rTp1;
+        rTp3 := rTp1;
+        rTlf := rTl1;
+        rTpf := rTp1;
+        rTf := rTl1 + rTp1;
+    END_IF
     rTl := fMed3(rTl1, rTl2, rTl3);
     rTp := fMed3(rTp1, rTp2, rTp3);
     rT := rTl + rTp;
@@ -555,7 +573,7 @@ IF (udiStep <> 9) AND (udiStep <> 10) THEN
         udiNew := 5;
     ELSIF (rTon > rTlink) AND NOT xOkEnc THEN
         udiNew := 6;
-    ELSIF (rVesAge > rTvesStale) AND (rT > rTmin) AND
+    ELSIF (rVesStale > rTvesStale) AND (rT > rTmin) AND
           ((udiStep = 2) OR (udiStep = 3) OR (udiStep = 11) OR (udiStep = 12) OR
            ((udiStep >= 5) AND (udiStep <= 8))) THEN
         udiNew := 7;
@@ -566,8 +584,11 @@ IF (udiStep <> 9) AND (udiStep <> 10) THEN
         udiNew := 4;
     END_IF
 ELSIF udiStep = 9 THEN
-    // в 9А отказ ПЧ или связи с ним — сразу 9Б
-    IF ((rTon > rTlink) AND (NOT xOkA1 OR NOT xOkA2)) OR xErrA1 OR xErrA2 THEN
+    // в 9А абсолютный перенатяг, отказ ПЧ или связи с ним — сразу 9Б
+    IF (rT > rTabs) OR (rTl > rTside) OR (rTp > rTside) THEN
+        udiNew := 2;
+        xNewB := TRUE;
+    ELSIF ((rTon > rTlink) AND (NOT xOkA1 OR NOT xOkA2)) OR xErrA1 OR xErrA2 THEN
         IF NOT xOkA1 THEN
             udiNew := 8;
         ELSIF NOT xOkA2 THEN
@@ -595,6 +616,8 @@ IF udiNew <> 0 THEN
     udiAlarm := udiNew;
     xOverMode := (udiNew = 1);
     rTsinceStart := 0.0;
+    udiOverCnt := 0;
+    udiBrkCnt := 0;
     IF xNewB THEN
         udiStep := 10;
     ELSE
@@ -656,7 +679,7 @@ CASE udiStep OF
         rMsTl := 0.0;
         rMsTp := 0.0;
         xSave := TRUE;
-    ELSIF xStartEdge AND xStopNc AND (udiN >= 1) AND (udiS > 0) THEN
+    ELSIF xStartEdge AND xStopNc AND (udiN >= 1) AND (udiS > 0) AND (rEncRstT <= 0.0) THEN
         rTsinceStart := 0.0;
         xUnwDone := FALSE;
         IF rL >= rLzap THEN
@@ -664,7 +687,7 @@ CASE udiStep OF
         ELSE
             udiStep := 11;
         END_IF
-    ELSIF xRevEdge AND xStopNc AND (rL > rLzap) THEN
+    ELSIF xRevEdge AND xStopNc AND (rL > rLzap) AND (rEncRstT <= 0.0) THEN
         udiStep := 8;
     END_IF
 
@@ -728,7 +751,12 @@ CASE udiStep OF
         rVtgt := rV1s;
     END_IF
     xDrive := TRUE;
-    udiDvMode := 1;
+    // в конце отмотки ниже V_полз — без PI, как в шаге 7
+    IF (rUnw >= rLotm) AND (rVref < rVpolz) THEN
+        udiDvMode := 4;
+    ELSE
+        udiDvMode := 1;
+    END_IF
     IF xStopReq THEN
         rLgrad := rLgrad - rUnw;
         IF rLgrad < 0.0 THEN
@@ -894,6 +922,11 @@ ELSE
     udiStep := 0;
 END_CASE
 
+// смена шага: окно аварии 7 начинается заново (весы с мёртвой зоной могли стоять в шагах 0, 1, 4)
+IF udiStep <> udiStepLast THEN
+    rVesStale := 0.0;
+END_IF
+
 // «Сброс аварии»: команда 5 держится t_сбр, затем 3; ошибка ПЧ осталась — авария остаётся
 IF ((udiStep = 9) OR (udiStep = 10)) AND xStopped THEN
     IF xRstAEdge AND NOT xResetting THEN
@@ -909,6 +942,8 @@ IF ((udiStep = 9) OR (udiStep = 10)) AND xStopped THEN
             xResetting := FALSE;
             IF NOT xErrA1 AND NOT xErrA2 THEN
                 udiAlarm := 0;
+                udiOverCnt := 0;
+                udiBrkCnt := 0;
                 udiStep := 0;
             END_IF
         END_IF
@@ -1130,7 +1165,13 @@ IF rTpan >= rTpanel THEN
     IF rTmp >= 0.0 THEN
         udiPL := REAL_TO_UDINT(rTmp + 0.5);
     ELSE
-        udiPL := 4294967295 - REAL_TO_UDINT(0.5 - rTmp) + 1;
+        // REAL_TO_UDINT округляет вниз: −0,005…0 м даёт 0, а не перенос через 2³²
+        udiTmp := REAL_TO_UDINT(0.5 - rTmp);
+        IF udiTmp = 0 THEN
+            udiPL := 0;
+        ELSE
+            udiPL := 4294967295 - udiTmp + 1;
+        END_IF
     END_IF
     udiPv := fU16S(rV * 10.0);
     udiPDvsh := REAL_TO_UDINT(rRvsh * 2000.0 + 0.5);
